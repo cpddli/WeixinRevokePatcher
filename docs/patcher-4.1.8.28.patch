@@ -1,14 +1,28 @@
 diff --git a/src/WeixinRevokePatcher/Program.cs b/src/WeixinRevokePatcher/Program.cs
 --- a/src/WeixinRevokePatcher/Program.cs
 +++ b/src/WeixinRevokePatcher/Program.cs
-@@ -49,6 +49,21 @@
-             { 129, 255, 183, 0, 0, 0, 144, 233 };
+@@ -6,6 +6,8 @@
+ using System.Runtime.InteropServices;
+ using System.Security.Cryptography;
+ using System.Text;
++using System.Threading;
++using System.Web.Script.Serialization;
+ using System.Windows.Forms;
+ using Microsoft.Win32;
+ 
+@@ -50,6 +52,120 @@
          private static readonly int[] RmpDuokaiPatchedB =
              { 137, 199, 185, 2, 0, 0, 0, 232, -1, -1, -1, -1, 129, 255, 183, 0, 0, 0, 144, 233 };
-+
+ 
 +        // 微信 4.1.8.28 官方原版 Weixin.dll 的 SHA256（Weixin.dll.bak 若等于它，说明是干净原版备份）
 +        public const string Official41828Sha256 =
 +            "b5a1d6c278ce0dc35282f8f5e682eb121c6d400ea9e44a819d47210dab8396f1";
++
++        private const string Supported41828 = "4.1.8.28";
++        private const string Supported42111 = "4.2.1.11";
++        private const int BetterWxTimeoutMs = 120000;
++        private const int BetterWxKillWaitMs = 10000;
++        private const int MaxCapturedOutput = 1024 * 1024;
 +
 +        public static bool IsOfficial41828Backup(string dllPath)
 +        {
@@ -20,23 +34,662 @@ diff --git a/src/WeixinRevokePatcher/Program.cs b/src/WeixinRevokePatcher/Progra
 +            }
 +            catch { return false; }
 +        }
- 
++
++        public static bool IsSupportedVersion(string dllPath, out string version)
++        {
++            try { version = FileVersionInfo.GetVersionInfo(dllPath).FileVersion; }
++            catch { version = ""; }
++            return version == Supported41828 || version == Supported42111 || IsLegacyRuleVersion(version);
++        }
++
++        private static void RequireSupportedVersion(string dllPath)
++        {
++            string version;
++            if (!IsSupportedVersion(dllPath, out version))
++                throw new Exception("不支持的微信版本：" + (string.IsNullOrEmpty(version) ? "无法读取版本" : version) + "。当前规则支持旧版 4.0.0.0–4.1.12.0（部分版本段）、4.1.8.28、4.2.1.11；已拒绝写入。");
++        }
++
++        private static FileSnapshot CaptureFile(string path, string directory)
++        {
++            FileSnapshot snapshot = new FileSnapshot();
++            snapshot.Source = path;
++            snapshot.Existed = File.Exists(path);
++            if (!snapshot.Existed) return snapshot;
++            snapshot.Hash = Sha256(path);
++            snapshot.Backup = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".bak");
++            File.Copy(path, snapshot.Backup, true);
++            if (Sha256(snapshot.Backup) != snapshot.Hash)
++                throw new Exception("无法校验事务快照：" + Path.GetFileName(path));
++            return snapshot;
++        }
++
++        private static InstallSnapshot CaptureSnapshot(string dllPath)
++        {
++            string directory = CreateSnapshotDirectory(dllPath);
++            try
++            {
++                InstallSnapshot snapshot = new InstallSnapshot();
++                snapshot.Directory = directory;
++                snapshot.Dll = CaptureFile(dllPath, directory);
++                snapshot.BetterBak = CaptureFile(dllPath + ".bak", directory);
++                snapshot.RmpBak = CaptureFile(dllPath + ".rmp.bak", directory);
++                snapshot.LegacyBak = CaptureFile(dllPath + ".rmp-legacy.bak", directory);
++                return snapshot;
++            }
++            catch
++            {
++                TryDeleteDirectory(directory);
++                throw;
++            }
++        }
++
++        private static string CreateSnapshotDirectory(string dllPath)
++        {
++            string[] bases = new string[] { Path.GetTempPath(), Path.GetDirectoryName(dllPath), Application.StartupPath };
++            foreach (string root in bases)
++            {
++                if (string.IsNullOrEmpty(root)) continue;
++                try
++                {
++                    string directory = Path.Combine(root, "WeixinRevokePatcher-" + Guid.NewGuid().ToString("N"));
++                    Directory.CreateDirectory(directory);
++                    return directory;
++                }
++                catch { }
++            }
++            throw new Exception("无法创建事务快照目录，已停止写入。");
++        }
++
++        private static void RestoreFile(FileSnapshot snapshot)
++        {
++            if (snapshot.Existed)
++            {
++                File.Copy(snapshot.Backup, snapshot.Source, true);
++                if (Sha256(snapshot.Source) != snapshot.Hash)
++                    throw new Exception("回滚后校验失败：" + Path.GetFileName(snapshot.Source));
++            }
++            else if (File.Exists(snapshot.Source))
++            {
++                File.Delete(snapshot.Source);
++            }
++        }
++
++        private static void Rollback(InstallSnapshot snapshot)
++        {
++            RestoreFile(snapshot.RmpBak);
++            RestoreFile(snapshot.LegacyBak);
++            RestoreFile(snapshot.BetterBak);
++            RestoreFile(snapshot.Dll);
++        }
++
++        private static void TryDeleteDirectory(string directory)
++        {
++            try { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
++            catch { }
++        }
++
          public class State
          {
-@@ -290,6 +305,16 @@
+             public string DllPath = "";
+@@ -58,7 +174,36 @@
+             public bool RmpDuokai;
+             public bool BetterWxBackup;
+             public bool BetterWxEnabled;
++            public bool LegacyBackup;
++            public bool LegacyEnabled;
++            public bool LegacyPartial;
++            public bool LegacyUnmatched;
+             public string Text = "";
++        }
++
++        private class FileSnapshot
++        {
++            public string Source;
++            public string Backup;
++            public bool Existed;
++            public string Hash;
++        }
++
++        private class InstallSnapshot
++        {
++            public string Directory;
++            public FileSnapshot Dll;
++            public FileSnapshot BetterBak;
++            public FileSnapshot RmpBak;
++            public FileSnapshot LegacyBak;
++        }
++
++        private class LegacyRule
++        {
++            public string Start = "";
++            public string End = "";
++            public int[] Search = new int[0];
++            public int[] Replace = new int[0];
+         }
+ 
+         public static string FindBetterWx()
+@@ -176,6 +321,278 @@
+             return -1;
+         }
+ 
++        private static bool IsVersionText(string value)
++        {
++            if (string.IsNullOrEmpty(value)) return false;
++            string[] parts = value.Split('.');
++            if (parts.Length != 4) return false;
++            foreach (string part in parts)
++            {
++                int number;
++                if (!int.TryParse(part, out number) || number < 0) return false;
++            }
++            return true;
++        }
++
++        private static int CompareVersions(string left, string right)
++        {
++            if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right))
++                return string.CompareOrdinal(left, right);
++            string[] a = left.Split('.');
++            string[] b = right.Split('.');
++            int length = Math.Max(a.Length, b.Length);
++            for (int i = 0; i < length; i++)
++            {
++                int av = i < a.Length ? int.Parse(a[i]) : 0;
++                int bv = i < b.Length ? int.Parse(b[i]) : 0;
++                if (av != bv) return av.CompareTo(bv);
++            }
++            return 0;
++        }
++
++        private static bool VersionInRange(string version, string start, string end)
++        {
++            if (string.IsNullOrEmpty(version) || string.IsNullOrEmpty(start)) return false;
++            return CompareVersions(version, start) >= 0 && (string.IsNullOrEmpty(end) || CompareVersions(version, end) < 0);
++        }
++
++        private static bool IsValidLegacyRule(LegacyRule rule)
++        {
++            if (rule == null || !IsVersionText(rule.Start) || (!string.IsNullOrEmpty(rule.End) && !IsVersionText(rule.End))) return false;
++            if (rule.Search == null || rule.Replace == null || rule.Search.Length == 0 || rule.Search.Length != rule.Replace.Length) return false;
++            bool changed = false;
++            for (int i = 0; i < rule.Search.Length; i++)
++            {
++                if (rule.Search[i] < 0 || rule.Search[i] > 255 || rule.Replace[i] < 0 || rule.Replace[i] > 255) return false;
++                if ((rule.Search[i] == 0x3F) != (rule.Replace[i] == 0x3F)) return false;
++                if (rule.Search[i] != rule.Replace[i]) changed = true;
++            }
++            return changed;
++        }
++
++        private static LegacyRule[] legacyRulesCache;
++        private static bool legacyRulesLoaded;
++
++        private static LegacyRule[] LoadLegacyRules()
++        {
++            if (legacyRulesLoaded) return legacyRulesCache;
++            legacyRulesCache = new LegacyRule[0];
++            try
++            {
++                string path = Path.Combine(Application.StartupPath, "legacy-rules.json");
++                if (File.Exists(path))
++                {
++                    JavaScriptSerializer serializer = new JavaScriptSerializer();
++                    LegacyRule[] loaded = serializer.Deserialize<LegacyRule[]>(File.ReadAllText(path, Encoding.UTF8));
++                    List<LegacyRule> valid = new List<LegacyRule>();
++                    if (loaded != null)
++                        foreach (LegacyRule rule in loaded)
++                            if (IsValidLegacyRule(rule)) valid.Add(rule);
++                    legacyRulesCache = valid.ToArray();
++                }
++            }
++            catch { legacyRulesCache = new LegacyRule[0]; }
++            legacyRulesLoaded = true;
++            return legacyRulesCache;
++        }
++
++        private static LegacyRule[] GetLegacyRulesForVersion(string version)
++        {
++            List<LegacyRule> selected = new List<LegacyRule>();
++            foreach (LegacyRule rule in LoadLegacyRules())
++                if (VersionInRange(version, rule.Start, rule.End)) selected.Add(rule);
++            return selected.ToArray();
++        }
++
++        private static bool IsLegacyRuleVersion(string version)
++        {
++            return GetLegacyRulesForVersion(version).Length > 0;
++        }
++
++        // RevokeMsgPatcher rules use 0x3F (and our -1 fallback) as a wildcard byte.
++        private static int FindLegacyIndex(byte[] data, int[] pattern, int startIndex)
++        {
++            int m = pattern.Length;
++            if (m == 0 || startIndex < 0 || startIndex > data.Length - m) return -1;
++            int limit = data.Length - m;
++            int first = -1;
++            for (int j = 0; j < m; j++)
++            {
++                if (pattern[j] != 0x3F && pattern[j] >= 0) { first = j; break; }
++            }
++            if (first < 0) return -1;
++            int i = startIndex;
++            while (i <= limit)
++            {
++                if (first == 0)
++                {
++                    i = Array.IndexOf<byte>(data, (byte)pattern[0], i, limit - i + 1);
++                    if (i < 0) return -1;
++                }
++                else if (data[i + first] != (byte)pattern[first])
++                {
++                    i++;
++                    continue;
++                }
++                bool ok = true;
++                for (int j = first + 1; j < m; j++)
++                {
++                    if (pattern[j] != 0x3F && pattern[j] >= 0 && data[i + j] != (byte)pattern[j]) { ok = false; break; }
++                }
++                if (ok) return i;
++                i++;
++            }
++            return -1;
++        }
++
++        private static int CountLegacyMatches(byte[] data, int[] pattern)
++        {
++            int first = FindLegacyIndex(data, pattern, 0);
++            if (first < 0) return 0;
++            int second = FindLegacyIndex(data, pattern, first + 1);
++            return second < 0 ? 1 : 2;
++        }
++
++        private static List<int> FindAllLegacyIndexes(byte[] data, int[] pattern)
++        {
++            List<int> hits = new List<int>();
++            int start = 0;
++            while (start <= data.Length - pattern.Length)
++            {
++                int found = FindLegacyIndex(data, pattern, start);
++                if (found < 0) break;
++                hits.Add(found);
++                start = found + 1;
++            }
++            return hits;
++        }
++
++        private static int[] BuildLegacyPatchedPattern(LegacyRule rule)
++        {
++            int[] patched = new int[rule.Search.Length];
++            for (int i = 0; i < patched.Length; i++)
++                patched[i] = rule.Search[i] == 0x3F ? 0x3F : rule.Replace[i];
++            return patched;
++        }
++
++        // 0 = original, 1 = all matching rules patched, 2 = partial/ambiguous, 3 = no rule matches, -1 = no rules.
++        private static int GetLegacyState(byte[] data, string version)
++        {
++            LegacyRule[] rules = GetLegacyRulesForVersion(version);
++            if (rules.Length == 0) return -1;
++            int original = 0;
++            int patched = 0;
++            int missing = 0;
++            foreach (LegacyRule rule in rules)
++            {
++                int originalHits = CountLegacyMatches(data, rule.Search);
++                int patchedHits = CountLegacyMatches(data, BuildLegacyPatchedPattern(rule));
++                if (originalHits >= 1) original++;
++                else if (patchedHits >= 1) patched++;
++                else missing++;
++            }
++            if (patched == rules.Length) return 1;
++            if (original == rules.Length) return 0;
++            if (missing == rules.Length) return 3;
++            return 2;
++        }
++
++        private const string LegacyInstalledText = "已安装（旧版 RevokeMsgPatcher 兼容模式；防撤回；提示可能在会话末尾）";
++
++        private static string ApplyLegacyRule(string dllPath, string version, Action<string> log)
++        {
++            LegacyRule[] rules = GetLegacyRulesForVersion(version);
++            if (rules.Length == 0) throw new Exception("当前微信版本没有匹配的旧版 RevokeMsgPatcher 防撤回规则。");
++            InstallSnapshot snapshot = CaptureSnapshot(dllPath);
++            try
++            {
++                byte[] data = File.ReadAllBytes(dllPath);
++                int state = GetLegacyState(data, version);
++                if (state == 1)
++                {
++                    log("已是旧版 RevokeMsgPatcher 兼容模式，无需重复安装。");
++                    TryDeleteDirectory(snapshot.Directory);
++                    return LegacyInstalledText;
++                }
++                if (state == 2) throw new Exception("检测到旧版补丁不完整、特征不唯一或存在未知改动，已拒绝修改。");
++                if (state == 3) throw new Exception("旧版规则特征未命中，当前 DLL 可能不是对应版本的原版。");
++
++                List<int[]> offsets = new List<int[]>();
++                foreach (LegacyRule rule in rules)
++                {
++                    List<int> hits = FindAllLegacyIndexes(data, rule.Search);
++                    if (hits.Count == 0) throw new Exception("旧版规则特征未命中：" + rule.Start + "–" + (string.IsNullOrEmpty(rule.End) ? "当前" : rule.End));
++                    offsets.Add(hits.ToArray());
++                }
++
++                for (int index = 0; index < rules.Length; index++)
++                {
++                    LegacyRule rule = rules[index];
++                    foreach (int offset in offsets[index])
++                    {
++                        for (int i = 0; i < rule.Replace.Length; i++)
++                            if (rule.Replace[i] != 0x3F) data[offset + i] = (byte)rule.Replace[i];
++                    }
++                }
++
++                string backup = dllPath + ".rmp-legacy.bak";
++                if (!File.Exists(backup)) File.Copy(dllPath, backup, true);
++                File.WriteAllBytes(dllPath, data);
++                if (GetLegacyState(data, version) != 1) throw new Exception("旧版补丁后置校验失败。");
++                int totalHits = 0;
++                foreach (int[] hits in offsets) totalHits += hits.Length;
++                log("已应用 RevokeMsgPatcher 旧版防撤回规则（" + rules.Length + " 条规则，" + totalHits + " 处命中，提示位置可能仍在会话末尾）。");
++                TryDeleteDirectory(snapshot.Directory);
++                return LegacyInstalledText;
++            }
++            catch (Exception error)
++            {
++                try
++                {
++                    Rollback(snapshot);
++                    log("旧版安装失败，回滚成功：" + error.Message);
++                }
++                catch (Exception rollbackError)
++                {
++                    throw new Exception("旧版安装失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
++                }
++                TryDeleteDirectory(snapshot.Directory);
++                throw;
++            }
++        }
++
++        private static string RestoreLegacy(string dllPath, Action<string> log)
++        {
++            string backup = dllPath + ".rmp-legacy.bak";
++            if (!File.Exists(backup)) throw new Exception("找不到旧版兼容备份：" + Path.GetFileName(backup));
++            InstallSnapshot snapshot = CaptureSnapshot(dllPath);
++            try
++            {
++                string expected = Sha256(backup);
++                File.Copy(backup, dllPath, true);
++                if (!string.Equals(Sha256(dllPath), expected, StringComparison.OrdinalIgnoreCase))
++                    throw new Exception("旧版备份恢复后校验失败。");
++                State state = Detect(dllPath);
++                log("已从 " + Path.GetFileName(backup) + " 恢复原版。");
++                TryDeleteDirectory(snapshot.Directory);
++                return state.Text;
++            }
++            catch (Exception error)
++            {
++                try
++                {
++                    Rollback(snapshot);
++                    log("旧版还原失败，回滚成功：" + error.Message);
++                }
++                catch (Exception rollbackError)
++                {
++                    throw new Exception("旧版还原失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
++                }
++                TryDeleteDirectory(snapshot.Directory);
++                throw;
++            }
++        }
++
+         public static string Sha256(string path)
+         {
+             using (SHA256 sha = SHA256.Create())
+@@ -205,8 +622,26 @@
+             s.RmpDuokai = FindIndex(data, RmpDuokaiPatchedA) >= 0 || FindIndex(data, RmpDuokaiPatchedB) >= 0;
+             s.BetterWxBackup = File.Exists(dllPath + ".bak");
+             s.BetterWxEnabled = Contains(data, "已阻止 ") && s.BetterWxBackup;
+-
+-            if (s.RmpFang || s.RmpDuokai)
++            s.LegacyBackup = File.Exists(dllPath + ".rmp-legacy.bak");
++            bool specialVersion = s.Version == Supported41828 || s.Version == Supported42111;
++            int legacyState = specialVersion ? -1 : GetLegacyState(data, s.Version);
++            s.LegacyEnabled = legacyState == 1;
++            s.LegacyPartial = legacyState == 2;
++            s.LegacyUnmatched = legacyState == 3;
++
++            if (s.LegacyEnabled)
++            {
++                s.Text = LegacyInstalledText;
++            }
++            else if (s.LegacyPartial)
++            {
++                s.Text = "检测到旧版防撤回补丁不完整、特征不唯一或存在未知改动";
++            }
++            else if (s.LegacyUnmatched)
++            {
++                s.Text = "未安装（未匹配到旧版防撤回特征，可能不是对应版本原版）";
++            }
++            else if (s.RmpFang || s.RmpDuokai)
+             {
+                 string what = "";
+                 if (s.RmpFang) what += "防撤回 ";
+@@ -221,6 +656,10 @@
+             {
+                 s.Text = "未启用（存在 BetterWX 备份）";
+             }
++            else if (s.LegacyBackup)
++            {
++                s.Text = "未启用（存在旧版兼容备份）";
++            }
+             else
+             {
+                 s.Text = "未安装";
+@@ -246,6 +685,8 @@
+         {
+             public int ExitCode;
+             public string Output = "";
++            public bool TimedOut;
++            public bool CouldNotConfirmExit;
+         }
+ 
+         public static RunResult RunBetterWx(string arguments)
+@@ -259,16 +700,48 @@
+             psi.RedirectStandardError = true;
+             psi.StandardOutputEncoding = Encoding.UTF8;
+             psi.StandardErrorEncoding = Encoding.UTF8;
++            psi.WorkingDirectory = Path.GetDirectoryName(exe);
+             RunResult r = new RunResult();
+             using (Process p = Process.Start(psi))
+             {
+-                string o = p.StandardOutput.ReadToEnd();
+-                string e = p.StandardError.ReadToEnd();
+-                p.WaitForExit();
+-                r.ExitCode = p.ExitCode;
+-                r.Output = (o + e).Trim();
++                StringBuilder output = new StringBuilder();
++                Thread stdout = new Thread(delegate() { ReadOutput(p.StandardOutput, output); });
++                Thread stderr = new Thread(delegate() { ReadOutput(p.StandardError, output); });
++                stdout.IsBackground = true;
++                stderr.IsBackground = true;
++                stdout.Start();
++                stderr.Start();
++                if (!p.WaitForExit(BetterWxTimeoutMs))
++                {
++                    r.TimedOut = true;
++                    try { p.Kill(); } catch { }
++                    if (!p.WaitForExit(BetterWxKillWaitMs)) r.CouldNotConfirmExit = true;
++                }
++                stdout.Join(5000);
++                stderr.Join(5000);
++                if (stdout.IsAlive || stderr.IsAlive) r.CouldNotConfirmExit = true;
++                if (!r.CouldNotConfirmExit && p.HasExited) r.ExitCode = p.ExitCode;
++                else r.ExitCode = -1;
++                r.Output = output.ToString().Trim();
+             }
+             return r;
++        }
++
++        private static void ReadOutput(StreamReader reader, StringBuilder output)
++        {
++            char[] buffer = new char[4096];
++            int count;
++            while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
++            {
++                lock (output)
++                {
++                    if (output.Length < MaxCapturedOutput)
++                    {
++                        int take = Math.Min(count, MaxCapturedOutput - output.Length);
++                        output.Append(buffer, 0, take);
++                    }
++                }
++            }
+         }
+ 
+         /// <summary>撤销 RevokeMsgPatcher 的字节修改，返回改了什么</summary>
+@@ -290,36 +763,99 @@
          public static string Install(string dllPath, Action<string> log)
          {
              if (IsWeChatRunning()) throw new Exception("微信正在运行，请先退出微信再安装补丁。");
-+
-+            // 若同目录的 Weixin.dll.bak 是 4.1.8.28 官方签名原版，而当前 Weixin.dll 已被
-+            // 其它补丁（如旧版 BetterWX-UI / RevokeMsgPatcher）改过，先从官方备份恢复，
-+            // 再让 BetterWX 以干净原版为基准打补丁。这样官方备份也能完整保留下来。
-+            if (IsOfficial41828Backup(dllPath) && !string.Equals(Sha256(dllPath), Official41828Sha256, StringComparison.OrdinalIgnoreCase))
+-            byte[] data = File.ReadAllBytes(dllPath);
+-            string reverted = RevertRmp(data);
+-            if (reverted.Length > 0)
+-            {
+-                string rmpBak = dllPath + ".rmp.bak";
+-                if (!File.Exists(rmpBak)) File.Copy(dllPath, rmpBak, true);
+-                File.WriteAllBytes(dllPath, data);
+-                log("已撤销 RevokeMsgPatcher 旧补丁：" + reverted + "（原文件备份为 " + Path.GetFileName(rmpBak) + "）");
+-            }
+-
+-            RunResult r = RunBetterWx("enable revoke \"" + dllPath + "\"");
+-            if (r.ExitCode != 0)
+-            {
+-                log("直接安装未通过：" + r.Output.Replace("\r", " ").Replace("\n", " "));
+-                log("改用 --force 以当前文件为基准重试…");
+-                r = RunBetterWx("enable revoke --force \"" + dllPath + "\"");
+-            }
+-            log(r.Output);
+-            if (r.ExitCode != 0) throw new Exception("安装失败：" + r.Output);
+-            State s = Detect(dllPath);
+-            return s.Text;
++            RequireSupportedVersion(dllPath);
++            string version;
++            IsSupportedVersion(dllPath, out version);
++            if (version != Supported41828 && version != Supported42111)
++                return ApplyLegacyRule(dllPath, version, log);
++            InstallSnapshot snapshot = CaptureSnapshot(dllPath);
++            try
 +            {
-+                File.Copy(dllPath + ".bak", dllPath, true);
-+                log("检测到微信 4.1.8.28 官方原版备份，已先把 Weixin.dll 恢复为原版，再安装新补丁。");
-+            }
++                if (File.Exists(dllPath + ".rmp-legacy.bak"))
++                {
++                    File.Copy(dllPath + ".rmp-legacy.bak", dllPath, true);
++                    log("检测到旧版兼容备份，已先恢复干净基线。");
++                }
++                if (IsOfficial41828Backup(dllPath) && !string.Equals(Sha256(dllPath), Official41828Sha256, StringComparison.OrdinalIgnoreCase))
++                {
++                    File.Copy(dllPath + ".bak", dllPath, true);
++                    log("检测到 4.1.8.28 官方原版备份，已恢复干净基线。");
++                }
 +
-             byte[] data = File.ReadAllBytes(dllPath);
-             string reverted = RevertRmp(data);
-             if (reverted.Length > 0)
++                byte[] data = File.ReadAllBytes(dllPath);
++                string reverted = RevertRmp(data);
++                if (reverted.Length > 0)
++                {
++                    string rmpBak = dllPath + ".rmp.bak";
++                    if (!File.Exists(rmpBak)) File.Copy(dllPath, rmpBak, true);
++                    File.WriteAllBytes(dllPath, data);
++                    log("已撤销 RevokeMsgPatcher 旧补丁：" + reverted + "（原文件备份为 " + Path.GetFileName(rmpBak) + "）");
++                }
++
++                RunResult r = RunBetterWx("enable revoke \"" + dllPath + "\"");
++                if (r.TimedOut || r.CouldNotConfirmExit)
++                    throw new Exception("安装过程超时或无法确认子进程已退出，已停止写入。" + r.Output);
++                log(r.Output);
++                if (r.ExitCode != 0) throw new Exception("安装失败：" + r.Output);
++                State s = Detect(dllPath);
++                if (!s.BetterWxEnabled) throw new Exception("命令结束但未确认防撤回已启用。");
++                TryDeleteDirectory(snapshot.Directory);
++                return s.Text;
++            }
++            catch (Exception error)
++            {
++                try
++                {
++                    Rollback(snapshot);
++                    log("安装失败，回滚成功：" + error.Message);
++                }
++                catch (Exception rollbackError)
++                {
++                    throw new Exception("安装失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
++                }
++                TryDeleteDirectory(snapshot.Directory);
++                throw;
++            }
+         }
+ 
+         public static string Restore(string dllPath, Action<string> log)
+         {
+             if (IsWeChatRunning()) throw new Exception("微信正在运行，请先退出微信再还原。");
+-            RunResult r = RunBetterWx("restore \"" + dllPath + "\"");
+-            log(r.Output);
+-            if (r.ExitCode != 0) throw new Exception("还原失败：" + r.Output);
+-            return Detect(dllPath).Text;
++            RequireSupportedVersion(dllPath);
++            string version;
++            IsSupportedVersion(dllPath, out version);
++            State pre = Detect(dllPath);
++            if (version != Supported41828 && version != Supported42111)
++                return RestoreLegacy(dllPath, log);
++            if (pre.LegacyBackup && !pre.BetterWxBackup)
++                return RestoreLegacy(dllPath, log);
++            InstallSnapshot snapshot = CaptureSnapshot(dllPath);
++            try
++            {
++                RunResult r = RunBetterWx("restore \"" + dllPath + "\"");
++                if (r.TimedOut || r.CouldNotConfirmExit)
++                    throw new Exception("还原过程超时或无法确认子进程已退出。" + r.Output);
++                log(r.Output);
++                if (r.ExitCode != 0) throw new Exception("还原失败：" + r.Output);
++                State state = Detect(dllPath);
++                if (!state.BetterWxBackup) throw new Exception("还原命令结束，但未确认备份仍存在。");
++                TryDeleteDirectory(snapshot.Directory);
++                return state.Text;
++            }
++            catch (Exception error)
++            {
++                try
++                {
++                    Rollback(snapshot);
++                    log("还原失败，回滚成功：" + error.Message);
++                }
++                catch (Exception rollbackError)
++                {
++                    throw new Exception("还原失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
++                }
++                TryDeleteDirectory(snapshot.Directory);
++                throw;
++            }
+         }
+     }
+ 
+@@ -376,7 +912,7 @@
+ 
+         public MainForm()
+         {
+-            Text = "微信防撤回补丁（撤回提示原位版） v1.0";
++            Text = "微信防撤回补丁（兼容版） v1.3";
+             ClientSize = new Size(600, 330);
+             FormBorderStyle = FormBorderStyle.FixedDialog;
+             MaximizeBox = false;
+@@ -511,7 +1047,7 @@
+             verLabel.Text = s.Version;
+             stateLabel.Text = s.Text;
+             installBtn.Enabled = true;
+-            restoreBtn.Enabled = s.BetterWxBackup || File.Exists(dll + ".rmp.bak");
++            restoreBtn.Enabled = s.BetterWxBackup || s.LegacyBackup || File.Exists(dll + ".rmp.bak");
+         }
+ 
+         private void Browse()
