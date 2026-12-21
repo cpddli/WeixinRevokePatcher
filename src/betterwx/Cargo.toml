@@ -1,0 +1,43 @@
+[package]
+name = "betterwx"
+version = "2.2.0"
+edition = "2024"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+warnings = "deny"
+
+[dependencies]
+aho-corasick = "1.1.5"
+crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
+dynasmrt = "5.1.0"
+exarmo-aarch64 = "0.4.0"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "fast_fmt", "code_asm", "instr_info"] }
+memchr = "2.8.3"
+object = { version = "0.40.0", default-features = false, features = ["read_core", "pe", "std", "macho"] }
+rustc-hash = "2.1.3"
+tempfile = "3.27.0"
+unicode-width = "0.2.3"
+
+[target."cfg(windows)".dependencies]
+wfd = "0.1.8"
+windows = { version = "0.62.2", features = ["ApplicationModel", "Foundation", "Management_Deployment", "System", "Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_RestartManager", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.56.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "NSWorkspace", "NSRunningApplication", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFURL", "CFString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSEnumerator", "NSFileManager", "NSData", "NSGeometry"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "CSCommon", "SecBase", "SecStaticCode", "SecRequirement"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

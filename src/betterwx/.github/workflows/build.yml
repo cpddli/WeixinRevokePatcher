@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    tags: ["**"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release Tag
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: windows-latest
+            file: target/release/betterwx.exe
+          - runner: macos-latest
+            file: target/betterwx
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Windows'
+        run: cargo build --release
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/betterwx -output target/betterwx
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.file }}
+          archive: false
+  release:
+    needs: build
+    if: github.event_name == 'push' || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          files: dist/*

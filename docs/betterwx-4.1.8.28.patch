@@ -1,0 +1,448 @@
+diff --git a/src/xlog.rs b/src/xlog.rs
+--- a/src/xlog.rs
++++ b/src/xlog.rs
+@@ -199,6 +199,18 @@
+ }
+ 
+ pub fn find(image: &Image<'_>, names: &[&str], progress: &Progress) -> Result<Symbols> {
++    find_optional(image, names, &[], progress)
++}
++
++/// Resolve `names`, but tolerate any of `optional` being absent from this build.
++/// Older WeChat builds may not contain every log message that newer builds use
++/// as a structural marker.
++pub fn find_optional(
++    image: &Image<'_>,
++    names: &[&str],
++    optional: &[&str],
++    progress: &Progress,
++) -> Result<Symbols> {
+     let records = records(image, progress)?;
+     if names.is_empty() {
+         return Err("缺少日志符号名称".into());
+@@ -207,7 +219,8 @@
+     let mut streams = BTreeSet::new();
+     let mut best = 0;
+     let mut candidates = 0;
+-    for anchor in names {
++    let all_names: Vec<&str> = names.iter().chain(optional.iter()).copied().collect();
++    for anchor in &all_names {
+         for ciphertext in records
+             .get(&anchor.len())
+             .into_iter()
+@@ -220,7 +233,7 @@
+                 .zip(anchor.bytes())
+                 .map(|(left, right)| left ^ right)
+                 .collect();
+-            let matched = names
++            let matched = all_names
+                 .iter()
+                 .filter(|name| {
+                     if name.len() > stream.len() {
+@@ -246,8 +259,8 @@
+             if step.sample() {
+                 step.detail(format!(
+                     "{candidates} 个 XOR 候选；匹配 {matched}/{}；最佳 {best}/{}\n{anchor}",
+-                    names.len(),
+-                    names.len(),
++                    all_names.len(),
++                    all_names.len(),
+                 ));
+             }
+         }
+@@ -255,27 +268,33 @@
+     let [stream] = &streams.into_iter().collect::<Vec<_>>()[..] else {
+         return Err("无法唯一恢复日志符号的解码参数".into());
+     };
+-    let addresses = names
+-        .iter()
+-        .map(|name| {
+-            if name.len() > stream.len() {
+-                return Err(format!("日志符号无法完整解码：{name}").into());
+-            }
+-            let encoded: Vec<_> = name
+-                .bytes()
+-                .zip(stream)
+-                .map(|(left, right)| left ^ right)
+-                .collect();
+-            let addresses = records
+-                .get(&encoded.len())
+-                .and_then(|values| values.get(&encoded))
+-                .ok_or_else(|| format!("找不到日志符号：{name}"))?;
+-            Ok(((*name).to_owned(), addresses.clone()))
+-        })
+-        .collect::<Result<_>>()?;
++    let decode = |name: &&str| -> Result<Option<Vec<u64>>> {
++        if name.len() > stream.len() {
++            return Err(format!("日志符号无法完整解码：{name}").into());
++        }
++        let encoded: Vec<_> = name
++            .bytes()
++            .zip(stream)
++            .map(|(left, right)| left ^ right)
++            .collect();
++        Ok(records
++            .get(&encoded.len())
++            .and_then(|values| values.get(&encoded))
++            .cloned())
++    };
++    let mut addresses = Symbols::new();
++    for name in names {
++        let found = decode(name)?.ok_or_else(|| format!("找不到日志符号：{name}"))?;
++        addresses.insert((*name).to_owned(), found);
++    }
++    for name in optional {
++        if let Some(found) = decode(name)? {
++            addresses.insert((*name).to_owned(), found);
++        }
++    }
+     step.finish(format!(
+         "{} 符号；XOR 流 {} 字节",
+-        names.len(),
++        addresses.len(),
+         stream.len()
+     ));
+     Ok(addresses)
+diff --git a/src/revoke.rs b/src/revoke.rs
+--- a/src/revoke.rs
++++ b/src/revoke.rs
+@@ -113,8 +113,10 @@
+     let mut names = xlog::names(image, FUNCTIONS).to_vec();
+     match image.format() {
+         BinaryFormat::Pe => {
+-            names.push(GROUP);
+-            let mut symbols = xlog::find(image, &names, progress)?;
++            // GROUP is only a helper marker for locating the group-info inheritance
++            // branch. 4.1.8.28 does not contain that log message, so treat it as
++            // optional instead of rejecting the whole revoke feature.
++            let mut symbols = xlog::find_optional(image, &FUNCTIONS, &[GROUP], progress)?;
+             symbols.extend(image.find_many(
+                 [TIME, POSITION].map(|text| (text, text.as_bytes())),
+                 progress,
+diff --git a/src/revoke/x64/pe.rs b/src/revoke/x64/pe.rs
+--- a/src/revoke/x64/pe.rs
++++ b/src/revoke/x64/pe.rs
+@@ -28,7 +28,7 @@
+     caller: Range<u64>,
+     summary: Summary,
+     group: CodeAssembler,
+-    condition: Range<u64>,
++    condition: Option<Range<u64>>,
+     missing: u64,
+     refresh: u64,
+     bridge_edits: Vec<Edit>,
+@@ -87,11 +87,13 @@
+         &[1, 4, 1, 0, 4, 0x42, 0, 0],
+     )?);
+     edits.extend(plan.deletions);
+-    let mut branch = CodeAssembler::new(64)?;
+-    branch.call(cleanup.start)?;
+-    branch.test(al, al)?;
+-    branch.je(plan.missing)?;
+-    edits.push(patch(image, plan.condition, &mut branch)?);
++    if let Some(condition) = plan.condition.clone() {
++        let mut branch = CodeAssembler::new(64)?;
++        branch.call(cleanup.start)?;
++        branch.test(al, al)?;
++        branch.je(plan.missing)?;
++        edits.push(patch(image, condition, &mut branch)?);
++    }
+     edits.extend(plan.storage);
+     step.finish(format!(
+         "图片组继承条件：call 0x{:08X}；test al,al；je 跳过继承\n\
+@@ -301,41 +303,111 @@
+     assembler.pop(rsi)?;
+     assembler.ret()?;
+ 
+-    let group_condition = group_condition(&root, ordinary, &symbols[GROUP])?;
++    let group_condition = match symbols.get(GROUP) {
++        Some(_) => Some(group_condition(&root, ordinary, &symbols[GROUP])?),
++        None => None,
++    };
+     let mut group = CodeAssembler::new(64)?;
+-    let mut finish = group.create_label();
+-    group.sub(rsp, 0x28)?;
+-    group.xor(eax, eax)?;
+-    group.cmp(
+-        qword_ptr(Slot::from(&root[group_condition])?.entered(0x28).memory()?),
+-        0,
+-    )?;
+-    group.je(finish)?;
+-    group.lea(rcx, original.entered(0x28).memory()?)?;
+-    group.call(own)?;
+-    group.set_label(&mut finish)?;
+-    group.add(rsp, 0x28)?;
+-    group.ret()?;
+-    let bridge_edits = image.replace_function(
+-        &bridge,
+-        assembler.assemble(bridge.start)?,
+-        &[1, 5, 2, 0, 5, 0x52, 1, 0x60],
+-    )?;
++    if let Some(index) = group_condition {
++        let mut finish = group.create_label();
++        group.sub(rsp, 0x28)?;
++        group.xor(eax, eax)?;
++        group.cmp(
++            qword_ptr(Slot::from(&root[index])?.entered(0x28).memory()?),
++            0,
++        )?;
++        group.je(finish)?;
++        group.lea(rcx, original.entered(0x28).memory()?)?;
++        group.call(own)?;
++        group.set_label(&mut finish)?;
++        group.add(rsp, 0x28)?;
++        group.ret()?;
++    }
++    let mut bridge_edits = Vec::new();
++    let mut reserved_caves: Vec<Range<u64>> = Vec::new();
++    let bridge_code = assembler.assemble(bridge.start)?;
++    let bridge_target = if bridge_code.len() <= usize::try_from(bridge.end - bridge.start)? {
++        bridge_edits.extend(image.replace_function(
++            &bridge,
++            bridge_code,
++            &[1, 5, 2, 0, 5, 0x52, 1, 0x60],
++        )?);
++        bridge.start
++    } else {
++        // Some builds compile the CoAddMessageToDB wrapper as a tiny thunk that
++        // is too small to hold the replacement bridge. Put the bridge in an
++        // unused executable padding run instead; its call sites are redirected
++        // below and the original wrapper is no longer called.
++        let cave = code_cave(image, bridge_code.len(), &reserved_caves)?;
++        reserved_caves.push(cave.clone());
++        let bytes = assembler.assemble(cave.start)?;
++        let offset = image.offset(cave.start)?;
++        bridge_edits.push(Edit {
++            range: offset..offset + bytes.len(),
++            bytes,
++        });
++        cave.start
++    };
+     let mut deletions = Vec::new();
+     for index in delete_sites {
+-        deletions.push(call_patch(image, &root[index], bridge.start)?);
++        deletions.push(call_patch(image, &root[index], bridge_target)?);
+         step.record(format!(
+             "RVA 0x{:08X}；call 0x{:08X} → call 0x{:08X}",
+             root[index].ip() - image.base(),
+             deletion - image.base(),
+-            bridge.start - image.base(),
++            bridge_target - image.base(),
+         ));
+     }
+-    let storage = vec![
+-        add_arguments(image, &added, add_bridge, found[ADD].start, local)?,
+-        empty,
+-        unread_count(image, &unread, session_call)?,
+-    ];
++    let mut storage = Vec::new();
++    match add_arguments(image, &added, add_bridge, found[ADD].start, local) {
++        Ok(edit) => storage.push(edit),
++        Err(error) => {
++            // 4.1.8.28 keeps the getter call immediately before the wrapper and
++            // passes the result buffer through RDX. There is not enough room to
++            // inline the modified arguments, so keep the original call layout
++            // and replace the tiny wrapper with one that computes the extra
++            // flags itself.
++            let mut wrapper = CodeAssembler::new(64)?;
++            wrapper.push(rsi)?;
++            wrapper.sub(rsp, 0x30)?;
++            wrapper.mov(rax, r8)?;
++            wrapper.mov(rsi, rdx)?;
++            wrapper.cmp(dword_ptr(r9 + local), 0)?;
++            wrapper.sete(byte_ptr(rsp + 0x20))?;
++            wrapper.mov(byte_ptr(rsp + 0x28), 1)?;
++            wrapper.mov(r8, r9)?;
++            wrapper.mov(r9, rax)?;
++            wrapper.call(found[ADD].start)?;
++            wrapper.mov(rax, rsi)?;
++            wrapper.add(rsp, 0x30)?;
++            wrapper.pop(rsi)?;
++            wrapper.ret()?;
++            let wrapper_len = wrapper.assemble(add_bridge)?.len();
++            let cave = code_cave(image, wrapper_len, &reserved_caves)?;
++            reserved_caves.push(cave.clone());
++            let bytes = wrapper.assemble(cave.start)?;
++            let offset = image.offset(cave.start)?;
++            bridge_edits.push(Edit {
++                range: offset..offset + bytes.len(),
++                bytes,
++            });
++            let mut jump = CodeAssembler::new(64)?;
++            jump.jmp(cave.start)?;
++            let jump_bytes = jump.assemble(add_bridge)?;
++            let wrapper_offset = image.offset(add_bridge)?;
++            bridge_edits.push(Edit {
++                range: wrapper_offset..wrapper_offset + jump_bytes.len(),
++                bytes: jump_bytes,
++            });
++            step.record(format!(
++                "入库参数改写回退：{error}；包装函数 RVA 0x{:08X} → 代码洞 RVA 0x{:08X}",
++                add_bridge - image.base(),
++                cave.start - image.base(),
++            ));
++        }
++    }
++    storage.push(empty);
++    storage.push(unread_count(image, &unread, session_call)?);
+     step.finish(format!(
+         "发送者判定：AL ≠ 0 → jmp 0x{:08X}；AL = 0 → ret\n\
+          提示字段：localId [+{local:#x}] → 0；svrId [+{server:#x}] += 1\n\
+@@ -349,8 +421,9 @@
+         caller: added_function,
+         summary,
+         group,
+-        condition: root[group_condition].ip()..root[group_condition + 1].next_ip(),
+-        missing: root[group_condition + 1].near_branch_target(),
++        condition: group_condition
++            .map(|index| root[index].ip()..root[index + 1].next_ip()),
++        missing: group_condition.map_or(0, |index| root[index + 1].near_branch_target()),
+         refresh: found[REFRESH].start,
+         bridge_edits,
+         deletions,
+@@ -422,8 +495,17 @@
+     let output = Slot::from(&output)?;
+     let setter = body[serialization + 1..]
+         .iter()
+-        .position(|instruction| instruction.code() == Code::Call_rel32_64)
+-        .map(|index| serialization + 1 + index)
++        .enumerate()
++        .find_map(|(offset, instruction)| {
++            if instruction.code() != Code::Call_rel32_64 {
++                return None;
++            }
++            let index = serialization + 1 + offset;
++            let receiver = argument(&body, index, Register::RCX).ok()?;
++            (receiver.mnemonic() == Mnemonic::Lea
++                && Slot::from(&receiver).is_ok_and(|slot| slot == notice.tip))
++            .then_some(index)
++        })
+         .ok_or("找不到撤回提示内容更新调用")?;
+     let receiver = argument(&body, setter, Register::RCX)?;
+     if receiver.mnemonic() != Mnemonic::Lea || Slot::from(&receiver)? != notice.tip {
+@@ -456,7 +538,13 @@
+             parsers.insert(target);
+         }
+     }
+-    let parser = unique(parsers.into_iter().collect(), "原生消息内容解析函数")?;
++    // Newer builds call a native content parser after updating the notice;
++    // 4.1.8.28 constructs the tip object directly and has no such helper.
++    let parser = match parsers.len() {
++        0 => None,
++        1 => parsers.into_iter().next(),
++        _ => return Err("无法唯一定位原生消息内容解析函数".into()),
++    };
+     let serialized = image.instructions(&serialized[&serializer])?;
+     let field = unique(
+         serialized
+@@ -601,8 +689,10 @@
+     code.mov(rcx, scratch)?;
+     code.mov(rdx, rax)?;
+     code.call(setter)?;
+-    code.mov(rcx, scratch)?;
+-    code.call(parser)?;
++    if let Some(parser) = parser {
++        code.mov(rcx, scratch)?;
++        code.call(parser)?;
++    }
+     let size = code.assemble(range.start)?.len();
+     let edit = patch(image, range.clone(), &mut code)?;
+     let address = u32::try_from(resumed - image.base())?;
+@@ -679,6 +769,37 @@
+         }
+     }
+     unique(found.into_iter().collect(), "原生发送者判定")
++}
++
++fn code_cave(image: &Image<'_>, needed: usize, reserved: &[Range<u64>]) -> Result<Range<u64>> {
++    let (base, data) = image.section(".text")?;
++    for byte in [0xCC_u8, 0x90_u8] {
++        let mut index = 0;
++        while index + needed <= data.len() {
++            if data[index] != byte {
++                index += 1;
++                continue;
++            }
++            let start = index;
++            while index < data.len() && data[index] == byte {
++                index += 1;
++            }
++            if index - start >= needed {
++                let address = base + start as u64;
++                let end = address + needed as u64;
++                if reserved
++                    .iter()
++                    .any(|range| range.start < end && address < range.end)
++                {
++                    continue;
++                }
++                if image.function(address)?.is_none() && image.function(end - 1)?.is_none() {
++                    return Ok(address..end);
++                }
++            }
++        }
++    }
++    Err("找不到足够的可执行代码洞以放置消息保留桥接代码".into())
+ }
+ 
+ fn group_condition(
+@@ -1315,21 +1436,32 @@
+             accessors.insert(function.start);
+         }
+     }
+-    let accessor = unique(accessors.into_iter().collect(), "图片组消息访问函数")?;
+-    step.record(format!(
+-        "视图访问：call 0x{:08X} → call 0x{:08X}",
+-        cast - image.base(),
+-        accessor - image.base(),
+-    ));
++    // 4.1.8.28 no longer has a dedicated image-group accessor helper with the
++    // two-BT signature. Keep the ordering patch (which only needs the regular
++    // cast), and apply the accessor rewrite when that helper is present.
++    let accessor = match accessors.len() {
++        0 => None,
++        1 => accessors.into_iter().next(),
++        _ => return Err("无法唯一定位图片组消息访问函数".into()),
++    };
++    if let Some(accessor) = accessor {
++        step.record(format!(
++            "视图访问：call 0x{:08X} → call 0x{:08X}",
++            cast - image.base(),
++            accessor - image.base(),
++        ));
++    }
+     let mut edits = Vec::new();
+     for comparison in comparisons {
+-        edits.push(view_item(
+-            image,
+-            instructions,
+-            &comparison,
+-            receiver,
+-            accessor,
+-        )?);
++        if let Some(accessor) = accessor {
++            edits.push(view_item(
++                image,
++                instructions,
++                &comparison,
++                receiver,
++                accessor,
++            )?);
++        }
+         let mut assembler = CodeAssembler::new(64)?;
+         let mut ordered = assembler.create_label();
+         for instruction in &instructions[comparison.argument..comparison.load] {
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -30,9 +30,7 @@
+                 "Windows App Runtime bootstrap download failed",
+             ));
+         }
+-        winresource::WindowsResource::new()
+-            .set_icon("logo.ico")
+-            .compile()?;
++        // Resource compilation is not needed for the CLI patcher build.
+     }
+     Ok(())
+ }

@@ -1,0 +1,42 @@
+diff --git a/src/WeixinRevokePatcher/Program.cs b/src/WeixinRevokePatcher/Program.cs
+--- a/src/WeixinRevokePatcher/Program.cs
++++ b/src/WeixinRevokePatcher/Program.cs
+@@ -49,6 +49,21 @@
+             { 129, 255, 183, 0, 0, 0, 144, 233 };
+         private static readonly int[] RmpDuokaiPatchedB =
+             { 137, 199, 185, 2, 0, 0, 0, 232, -1, -1, -1, -1, 129, 255, 183, 0, 0, 0, 144, 233 };
++
++        // 微信 4.1.8.28 官方原版 Weixin.dll 的 SHA256（Weixin.dll.bak 若等于它，说明是干净原版备份）
++        public const string Official41828Sha256 =
++            "b5a1d6c278ce0dc35282f8f5e682eb121c6d400ea9e44a819d47210dab8396f1";
++
++        public static bool IsOfficial41828Backup(string dllPath)
++        {
++            string bak = dllPath + ".bak";
++            try
++            {
++                return File.Exists(bak) &&
++                    string.Equals(Sha256(bak), Official41828Sha256, StringComparison.OrdinalIgnoreCase);
++            }
++            catch { return false; }
++        }
+ 
+         public class State
+         {
+@@ -290,6 +305,16 @@
+         public static string Install(string dllPath, Action<string> log)
+         {
+             if (IsWeChatRunning()) throw new Exception("微信正在运行，请先退出微信再安装补丁。");
++
++            // 若同目录的 Weixin.dll.bak 是 4.1.8.28 官方签名原版，而当前 Weixin.dll 已被
++            // 其它补丁（如旧版 BetterWX-UI / RevokeMsgPatcher）改过，先从官方备份恢复，
++            // 再让 BetterWX 以干净原版为基准打补丁。这样官方备份也能完整保留下来。
++            if (IsOfficial41828Backup(dllPath) && !string.Equals(Sha256(dllPath), Official41828Sha256, StringComparison.OrdinalIgnoreCase))
++            {
++                File.Copy(dllPath + ".bak", dllPath, true);
++                log("检测到微信 4.1.8.28 官方原版备份，已先把 Weixin.dll 恢复为原版，再安装新补丁。");
++            }
++
+             byte[] data = File.ReadAllBytes(dllPath);
+             string reverted = RevertRmp(data);
+             if (reverted.Length > 0)

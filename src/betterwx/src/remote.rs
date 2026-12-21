@@ -1,0 +1,123 @@
+use std::{collections::BTreeMap, ops::Range};
+
+use object::{Architecture, BinaryFormat};
+
+use crate::{
+    Result,
+    feature::{Analysis, Edit, Feature, Mode, Target},
+    image::{Image, References, Symbols, functions},
+    progress::Progress,
+    xlog,
+};
+
+mod arm64;
+mod x64;
+
+const FILTER: &str = "virtual mmui::WeChatNativeEventFilter::nativeEventFilter";
+const CHECK: &str = "kernel::service::CheckCallbackWin";
+const EVENT: &str = "_CGEventGetIntegerValueField";
+const TASK: &str = "_task_info";
+
+pub const FEATURE: Feature = Feature {
+    id: "remote",
+    name: "兼容外部工具",
+    description: "缓解模拟输入、无障碍、Agent、远控兼容性",
+    modes: &[Mode::enabled(())],
+    targets: &[
+        Target {
+            file: None,
+            find,
+            scan,
+        },
+        #[cfg(windows)]
+        Target {
+            file: Some("wcprobe.dll"),
+            find: crate::probe::find,
+            scan: crate::probe::scan,
+        },
+    ],
+};
+
+struct Scan {
+    symbols: Symbols,
+}
+
+fn checks(image: &Image<'_>) -> [&'static str; 2] {
+    match image.format() {
+        BinaryFormat::MachO => [EVENT, TASK],
+        _ => [FILTER, CHECK],
+    }
+}
+
+fn find(image: &Image<'_>, progress: &Progress) -> Result<Symbols> {
+    let names = checks(image);
+    match image.format() {
+        BinaryFormat::MachO => {
+            let mut imports = image.imports()?;
+            imports.retain(|name, _| names.contains(&name.as_str()));
+            Ok(imports)
+        }
+        _ => xlog::find(image, &[FILTER, "wechat_application.cc", CHECK], progress),
+    }
+}
+
+fn scan(symbols: Symbols) -> Box<dyn Analysis> {
+    Box::new(Scan { symbols })
+}
+
+impl Analysis for Scan {
+    fn visit(
+        &mut self,
+        _image: &Image<'_>,
+        _function: &Range<u64>,
+        _references: &References,
+        _progress: &Progress,
+    ) -> Result<Vec<Edit>> {
+        Ok(Vec::new())
+    }
+
+    fn finish(
+        self: Box<Self>,
+        image: &Image<'_>,
+        references: &References,
+        progress: &Progress,
+    ) -> Result<Vec<Mode>> {
+        let mut edits = Vec::new();
+        for name in checks(image) {
+            let candidates = functions(name, &self.symbols, references);
+            match name {
+                FILTER => edits.extend(x64::input(image, &candidates, progress)?),
+                CHECK => edits.extend(x64::capture(image, &candidates, progress)?),
+                _ => {
+                    let targets = self
+                        .symbols
+                        .get(name)
+                        .ok_or_else(|| format!("找不到探针接口：{name}"))?;
+                    let mut found = BTreeMap::new();
+                    for function in candidates.values() {
+                        progress.check()?;
+                        let changes = match image.architecture() {
+                            Architecture::Aarch64 => arm64::detect(image, function, targets, name)?,
+                            _ => x64::detect(image, function, targets, name)?,
+                        };
+                        if !changes.is_empty() {
+                            found.insert(function.start, changes);
+                        }
+                    }
+                    let label = if name == EVENT {
+                        "输入来源检测"
+                    } else {
+                        "任务访问检测"
+                    };
+                    let [(address, changes)] = &found.into_iter().collect::<Vec<_>>()[..] else {
+                        return Err(format!("无法唯一定位{label}").into());
+                    };
+                    let step = progress.activity("准备补丁");
+                    edits.extend(changes.iter().cloned());
+                    step.finish(format!("{label}；RVA 0x{:08X}", address - image.base()));
+                }
+            }
+        }
+        Ok(vec![Mode::enabled(edits)])
+    }
+}
