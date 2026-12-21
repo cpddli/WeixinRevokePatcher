@@ -1,4 +1,4 @@
-微信防撤回补丁（兼容版） v1.3
+微信防撤回补丁（兼容版） v1.4
 ============================
 
 是什么
@@ -13,6 +13,8 @@ v1.1 在保留 BetterWX v2.2.0 对微信 4.2.1.11 适配的基础上，新增对
 v1.2 外壳安全更新：安装和还原前会保存 DLL、BetterWX 备份、旧补丁备份的事务快照；外部命令超时、退出状态无法确认或后置状态未确认时会停止并回滚；不再把所有失败自动改成 --force 重试。
 
 v1.3 旧版兼容模式：参考 RevokeMsgPatcher 2.2 的公开规则，支持 4.0.0.0–4.1.12.0 之间列出的版本段。旧版模式按版本段匹配、等长字节替换，并把同一条规则的所有命中位置一起处理；单独保存为 Weixin.dll.rmp-legacy.bak。旧版提示可能仍位于会话末尾，不承诺 BetterWX 的原位提示效果。
+
+v1.4 新增“禁止更新（跨版本）”：不依赖 Weixin.dll 版本，直接屏蔽 Weixin.exe 的 `update.data` 更新入口并停用 WeixinUpdate.exe；原文件备份为 Weixin.exe.no-update.bak / WeixinUpdate.exe.disabled，可一键恢复。
 
 文件
 ----
@@ -46,12 +48,15 @@ docs/旧版规则来源.md     旧版规则来源与边界说明
    - 成功后重新打开微信，让别人撤回一条消息：原消息还在；BetterWX 模式下提示在原消息下面，旧版兼容模式下提示位置可能仍在会话末尾。
 6. 「备份还原」：BetterWX 模式调用 betterwx.exe restore；旧版兼容模式从 Weixin.dll.rmp-legacy.bak 恢复；如果存在 Weixin.dll.rmp.bak，
    会问你要不要一并恢复到原来的 RevokeMsgPatcher 旧补丁状态。
+7. 「禁止更新」：点击后退出微信并执行跨版本更新阻断；按钮会变为「恢复更新」，再次点击即可还原 Weixin.exe 和 WeixinUpdate.exe。
 
 命令行（可选）
 --------------
 WeixinRevokePatcher.exe --cli status  [Weixin.dll 路径]
 WeixinRevokePatcher.exe --cli install [Weixin.dll 路径]
 WeixinRevokePatcher.exe --cli restore [Weixin.dll 路径]
+WeixinRevokePatcher.exe --cli no-update   [Weixin.dll 路径]
+WeixinRevokePatcher.exe --cli allow-update [Weixin.dll 路径]
 
 也可以单独用 betterwx.exe：
   betterwx.exe status  "…\4.1.8.28\Weixin.dll"
@@ -80,3 +85,5 @@ WeixinRevokePatcher.exe --cli restore [Weixin.dll 路径]
 - 打补丁前 BetterWX 会把当时的 Weixin.dll 备份成同目录的 Weixin.dll.bak。
 - 只改 Weixin.dll，不动聊天记录和其它文件。
 - 旧版兼容模式只是规则级适配，未在每一种旧版本上做实机验证；如果特征未命中或处于半补丁状态会拒绝写入。
+- “禁止更新”通过 Weixin.exe / WeixinUpdate.exe 实现，不依赖 DLL 版本；若当前安装找不到这两个更新组件会拒绝修改。
+- 自动登录、保留登录信息、系统通知、多账号共存等其它 BetterWX 功能仍依赖具体版本的函数特征，不能保证全版本适用，本工具没有把它们伪装成通用功能。

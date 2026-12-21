@@ -178,6 +178,8 @@ namespace WeixinRevokePatcher
             public bool LegacyEnabled;
             public bool LegacyPartial;
             public bool LegacyUnmatched;
+            public bool NoUpdateEnabled;
+            public bool NoUpdatePartial;
             public string Text = "";
         }
 
@@ -196,6 +198,12 @@ namespace WeixinRevokePatcher
             public FileSnapshot BetterBak;
             public FileSnapshot RmpBak;
             public FileSnapshot LegacyBak;
+        }
+
+        private class NoUpdateSnapshot
+        {
+            public string Directory;
+            public List<FileSnapshot> Files = new List<FileSnapshot>();
         }
 
         private class LegacyRule
@@ -593,6 +601,210 @@ namespace WeixinRevokePatcher
             }
         }
 
+        private static string FindInstallRootPath(string dllPath)
+        {
+            string versionDir = Path.GetDirectoryName(Path.GetFullPath(dllPath));
+            DirectoryInfo parentInfo = Directory.GetParent(versionDir);
+            string parent = parentInfo != null ? parentInfo.FullName : null;
+            if (parent != null && File.Exists(Path.Combine(parent, "Weixin.exe"))) return parent;
+            if (File.Exists(Path.Combine(versionDir, "Weixin.exe"))) return versionDir;
+            return parent ?? versionDir;
+        }
+
+        private static string FindLauncherPath(string dllPath)
+        {
+            return Path.Combine(FindInstallRootPath(dllPath), "Weixin.exe");
+        }
+
+        private static string FindUpdaterPath(string dllPath)
+        {
+            string versionDir = Path.GetDirectoryName(Path.GetFullPath(dllPath));
+            string root = FindInstallRootPath(dllPath);
+            string[] dirs = new string[] { versionDir, root };
+            foreach (string dir in dirs)
+            {
+                string candidate = Path.Combine(dir, "WeixinUpdate.exe");
+                if (File.Exists(candidate) || File.Exists(candidate + ".disabled")) return candidate;
+            }
+            return Path.Combine(versionDir, "WeixinUpdate.exe");
+        }
+
+        private static int FindAscii(byte[] data, byte[] pattern, int startIndex)
+        {
+            int m = pattern.Length;
+            int limit = data.Length - m;
+            for (int i = startIndex; i <= limit; i++)
+            {
+                bool ok = true;
+                for (int j = 0; j < m; j++)
+                    if (data[i + j] != pattern[j]) { ok = false; break; }
+                if (ok) return i;
+            }
+            return -1;
+        }
+
+        private static bool HasUpdateMarker(string launcherPath)
+        {
+            try
+            {
+                if (!File.Exists(launcherPath)) return false;
+                byte[] data = File.ReadAllBytes(launcherPath);
+                return FindAscii(data, Encoding.ASCII.GetBytes("update.data\0"), 0) >= 0;
+            }
+            catch { return false; }
+        }
+
+        private static void DetectNoUpdateState(string dllPath, State state)
+        {
+            string launcher = FindLauncherPath(dllPath);
+            string updater = FindUpdaterPath(dllPath);
+            bool launcherExists = File.Exists(launcher);
+            bool backupExists = File.Exists(launcher + ".no-update.bak");
+            bool disabledExists = File.Exists(updater + ".disabled");
+            bool updaterDisabled = disabledExists && !File.Exists(updater);
+            bool markerGone = launcherExists && !HasUpdateMarker(launcher);
+            state.NoUpdateEnabled = (backupExists && markerGone) || updaterDisabled;
+            state.NoUpdatePartial = !state.NoUpdateEnabled && (backupExists || disabledExists || (launcherExists && markerGone));
+        }
+
+        private static NoUpdateSnapshot CaptureNoUpdateSnapshot(string dllPath)
+        {
+            string launcher = FindLauncherPath(dllPath);
+            string updater = FindUpdaterPath(dllPath);
+            NoUpdateSnapshot snapshot = new NoUpdateSnapshot();
+            snapshot.Directory = CreateSnapshotDirectory(launcher);
+            string[] paths = new string[] { launcher, launcher + ".no-update.bak", updater, updater + ".disabled" };
+            foreach (string path in paths) snapshot.Files.Add(CaptureFile(path, snapshot.Directory));
+            return snapshot;
+        }
+
+        private static void RollbackNoUpdate(NoUpdateSnapshot snapshot)
+        {
+            foreach (FileSnapshot file in snapshot.Files) RestoreFile(file);
+        }
+
+        public static string SetNoUpdate(string dllPath, bool enabled, Action<string> log)
+        {
+            if (IsWeChatRunning()) throw new Exception("微信正在运行，请先退出微信再修改更新设置。");
+            return enabled ? DisableUpdate(dllPath, log) : AllowUpdate(dllPath, log);
+        }
+
+        private static string DisableUpdate(string dllPath, Action<string> log)
+        {
+            string launcher = FindLauncherPath(dllPath);
+            string updater = FindUpdaterPath(dllPath);
+            bool hasLauncher = File.Exists(launcher);
+            bool hasUpdater = File.Exists(updater);
+            if (!hasLauncher && !hasUpdater && !File.Exists(updater + ".disabled"))
+                throw new Exception("当前微信安装未找到可用的更新组件，未修改任何文件。");
+            NoUpdateSnapshot snapshot = CaptureNoUpdateSnapshot(dllPath);
+            try
+            {
+                bool changed = false;
+                if (hasLauncher)
+                {
+                    byte[] data = File.ReadAllBytes(launcher);
+                    byte[] marker = Encoding.ASCII.GetBytes("update.data\0");
+                    int found = FindAscii(data, marker, 0);
+                    if (found >= 0)
+                    {
+                        string backup = launcher + ".no-update.bak";
+                        if (!File.Exists(backup)) File.Copy(launcher, backup, true);
+                        int start = 0;
+                        while ((found = FindAscii(data, marker, start)) >= 0)
+                        {
+                            for (int i = 0; i < marker.Length; i++) data[found + i] = 0;
+                            start = found + 1;
+                        }
+                        File.WriteAllBytes(launcher, data);
+                        changed = true;
+                        log("已屏蔽 Weixin.exe 的更新入口标记。");
+                    }
+                }
+                if (hasUpdater)
+                {
+                    string disabled = updater + ".disabled";
+                    if (!File.Exists(disabled))
+                    {
+                        File.Move(updater, disabled);
+                        changed = true;
+                        log("已停用更新程序 WeixinUpdate.exe。");
+                    }
+                }
+                State state = Detect(dllPath);
+                if (!state.NoUpdateEnabled)
+                {
+                    if (!changed) throw new Exception("当前微信安装未找到可用的更新组件，未修改任何文件。");
+                    throw new Exception("禁止更新后置校验失败。");
+                }
+                TryDeleteDirectory(snapshot.Directory);
+                return "已启用（禁止微信更新，跨版本）";
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    RollbackNoUpdate(snapshot);
+                    log("禁止更新失败，回滚成功：" + error.Message);
+                }
+                catch (Exception rollbackError)
+                {
+                    throw new Exception("禁止更新失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
+                }
+                TryDeleteDirectory(snapshot.Directory);
+                throw;
+            }
+        }
+
+        private static string AllowUpdate(string dllPath, Action<string> log)
+        {
+            string launcher = FindLauncherPath(dllPath);
+            string updater = FindUpdaterPath(dllPath);
+            NoUpdateSnapshot snapshot = CaptureNoUpdateSnapshot(dllPath);
+            try
+            {
+                bool changed = false;
+                string backup = launcher + ".no-update.bak";
+                if (File.Exists(backup))
+                {
+                    File.Copy(backup, launcher, true);
+                    File.Delete(backup);
+                    changed = true;
+                    log("已恢复 Weixin.exe 的更新入口。");
+                }
+                string disabled = updater + ".disabled";
+                if (File.Exists(disabled) && !File.Exists(updater))
+                {
+                    File.Move(disabled, updater);
+                    changed = true;
+                    log("已恢复更新程序 WeixinUpdate.exe。");
+                }
+                else if (File.Exists(disabled) && File.Exists(updater))
+                {
+                    File.Delete(disabled);
+                    changed = true;
+                }
+                State state = Detect(dllPath);
+                if (state.NoUpdateEnabled) throw new Exception("恢复更新后置校验失败。");
+                TryDeleteDirectory(snapshot.Directory);
+                return changed ? "未启用（允许微信更新）" : "未启用（本来允许微信更新）";
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    RollbackNoUpdate(snapshot);
+                    log("恢复更新失败，回滚成功：" + error.Message);
+                }
+                catch (Exception rollbackError)
+                {
+                    throw new Exception("恢复更新失败，回滚失败：" + rollbackError.Message + "；事务快照保留在 " + snapshot.Directory + "。原错误：" + error.Message);
+                }
+                TryDeleteDirectory(snapshot.Directory);
+                throw;
+            }
+        }
+
         public static string Sha256(string path)
         {
             using (SHA256 sha = SHA256.Create())
@@ -628,6 +840,7 @@ namespace WeixinRevokePatcher
             s.LegacyEnabled = legacyState == 1;
             s.LegacyPartial = legacyState == 2;
             s.LegacyUnmatched = legacyState == 3;
+            DetectNoUpdateState(dllPath, s);
 
             if (s.LegacyEnabled)
             {
@@ -875,6 +1088,7 @@ namespace WeixinRevokePatcher
                     Patcher.State s = Patcher.Detect(dll);
                     Console.WriteLine("版本：" + s.Version);
                     Console.WriteLine("状态：" + s.Text);
+                    Console.WriteLine("禁止更新：" + (s.NoUpdateEnabled ? "已启用（跨版本）" : (s.NoUpdatePartial ? "状态不完整" : "未启用")));
                     return 0;
                 }
                 if (cmd == "install")
@@ -889,7 +1103,19 @@ namespace WeixinRevokePatcher
                     Console.WriteLine("状态：" + text);
                     return 0;
                 }
-                Console.WriteLine("未知命令：" + cmd + "（可用：status / install / restore）");
+                if (cmd == "no-update")
+                {
+                    string text = Patcher.SetNoUpdate(dll, true, delegate(string line) { Console.WriteLine(line); });
+                    Console.WriteLine("禁止更新：" + text);
+                    return 0;
+                }
+                if (cmd == "allow-update")
+                {
+                    string text = Patcher.SetNoUpdate(dll, false, delegate(string line) { Console.WriteLine(line); });
+                    Console.WriteLine("禁止更新：" + text);
+                    return 0;
+                }
+                Console.WriteLine("未知命令：" + cmd + "（可用：status / install / restore / no-update / allow-update）");
                 return 2;
             }
             catch (Exception ex)
@@ -908,6 +1134,7 @@ namespace WeixinRevokePatcher
         private TextBox logBox;
         private Button installBtn;
         private Button restoreBtn;
+        private Button updateBtn;
         private Button browseBtn;
 
         public MainForm()
@@ -988,6 +1215,13 @@ namespace WeixinRevokePatcher
             restoreBtn.Click += delegate { DoRestore(); };
             Controls.Add(restoreBtn);
 
+            updateBtn = new Button();
+            updateBtn.Text = "禁止更新";
+            updateBtn.Location = new Point(250, 150);
+            updateBtn.Size = new Size(100, 32);
+            updateBtn.Click += delegate { DoToggleUpdate(); };
+            Controls.Add(updateBtn);
+
             logBox = new TextBox();
             logBox.Multiline = true;
             logBox.ReadOnly = true;
@@ -1048,6 +1282,8 @@ namespace WeixinRevokePatcher
             stateLabel.Text = s.Text;
             installBtn.Enabled = true;
             restoreBtn.Enabled = s.BetterWxBackup || s.LegacyBackup || File.Exists(dll + ".rmp.bak");
+            updateBtn.Enabled = true;
+            updateBtn.Text = s.NoUpdateEnabled ? "恢复更新" : "禁止更新";
         }
 
         private void Browse()
@@ -1124,6 +1360,30 @@ namespace WeixinRevokePatcher
                 RefreshState();
                 Log("完成：" + stateLabel.Text);
                 MessageBox.Show(this, "已还原。\n\n" + stateLabel.Text, "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                Log("错误：" + ex.Message);
+                MessageBox.Show(this, ex.Message, "失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                RefreshState();
+            }
+        }
+
+        private void DoToggleUpdate()
+        {
+            string dll = Patcher.ResolveDll(pathBox.Text.Trim());
+            if (dll == null) { MessageBox.Show(this, "找不到 Weixin.dll，请先选择正确的路径。", "提示"); return; }
+            if (!EnsureWeChatClosed()) return;
+            installBtn.Enabled = false;
+            restoreBtn.Enabled = false;
+            updateBtn.Enabled = false;
+            try
+            {
+                bool enabled = !Patcher.Detect(dll).NoUpdateEnabled;
+                string text = Patcher.SetNoUpdate(dll, enabled, delegate(string line) { Log(line); });
+                RefreshState();
+                Log("禁止更新：" + text);
+                MessageBox.Show(this, text + "\n\n禁止更新通过 Weixin.exe 入口和 WeixinUpdate.exe 实现，不依赖微信 DLL 版本。", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
